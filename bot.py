@@ -2,14 +2,14 @@ import os
 import logging
 import asyncio
 from pathlib import Path
-from typing import Optional
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Document
+from typing import Optional, Any
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Document, Message
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler,
     ContextTypes, filters
 )
 from telegram.constants import ParseMode
-from telegram.error import TimedOut, NetworkError
+from telegram.error import TimedOut, NetworkError, BadRequest
 
 from config import BOT_TOKEN, MAX_FILE_SIZE, TEMP_DIR, SUPPORTED_FORMATS, TIMEOUT_SETTINGS
 from pdf_converter import PDFConverter
@@ -53,13 +53,42 @@ class PDFBot:
             logger.error(f"Ошибка сети при скачивании файла: {e}")
             return False
         except Exception as e:
-            logger.error(f"Неожиданная ошибка при скачивании файла: {e}")
+            logger.exception(f"Неожиданная ошибка при скачивании файла: {e}")
             return False
     
-    async def _send_file_with_timeout(self, bot, chat_id: int, file_path: Path, 
-                                    filename: str, caption: str) -> bool:
-        """Отправляет файл с таймаутом"""
+    async def _send_file_with_timeout(self, bot, chat: Optional[Any], file_path: Path, 
+                                    filename: str, caption: str, update: Optional[Update] = None) -> bool:
+        """
+        Отправляет файл с таймаутом.
+        Параметр chat может быть:
+         - int (chat_id)
+         - telegram.Message (тогда используется .chat.id)
+         - None (тогда пытаемся определить chat_id из update)
+        В случае ошибки 'unexpected type of input peer' выполняем fallback — отправляем файл пользователю, инициировавшему callback.
+        """
         try:
+            # Нормализуем chat_id
+            chat_id = None
+            if isinstance(chat, int):
+                chat_id = chat
+            elif isinstance(chat, Message):
+                chat_id = chat.chat.id
+            elif hasattr(chat, "chat") and hasattr(chat.chat, "id"):
+                # случай, если передали Message-like объект
+                chat_id = chat.chat.id
+            elif update is not None:
+                # Пытаемся извлечь из update
+                if update.effective_chat:
+                    chat_id = update.effective_chat.id
+                elif update.callback_query and update.callback_query.message:
+                    chat_id = update.callback_query.message.chat.id
+                elif update.effective_user:
+                    chat_id = update.effective_user.id
+            
+            if chat_id is None:
+                raise ValueError("Не удалось определить chat_id для отправки файла")
+            
+            logger.debug(f"Отправка файла {filename} в чат {chat_id}")
             with open(file_path, 'rb') as file:
                 await asyncio.wait_for(
                     bot.send_document(
@@ -79,8 +108,39 @@ class PDFBot:
         except (TimedOut, NetworkError) as e:
             logger.error(f"Ошибка сети при отправке файла: {e}")
             return False
+        except BadRequest as e:
+            err_str = str(e)
+            logger.error(f"BadRequest при отправке файла: {err_str}")
+            # Часто 'unexpected type of input peer' приходит в BadRequest
+            if 'unexpected type of input peer' in err_str.lower():
+                # Попробуем отправить результат напрямую пользователю, если есть информация
+                try:
+                    user_id = None
+                    if update and update.callback_query and update.callback_query.from_user:
+                        user_id = update.callback_query.from_user.id
+                    elif update and update.effective_user:
+                        user_id = update.effective_user.id
+                    
+                    if user_id:
+                        logger.info(f"Фоллбек: отправка файла {filename} напрямую пользователю {user_id}")
+                        # пробуем отправить напрямую пользователю
+                        with open(file_path, 'rb') as file:
+                            await asyncio.wait_for(
+                                bot.send_document(
+                                    chat_id=user_id,
+                                    document=file,
+                                    filename=filename,
+                                    caption=(caption + "\n\n(Отправлено напрямую, так как не удалось доставить в исходный чат)"),
+                                    parse_mode=ParseMode.HTML
+                                ),
+                                timeout=TIMEOUT_SETTINGS['file_upload']
+                            )
+                        return True
+                except Exception as e2:
+                    logger.exception(f"Фоллбек отправки не удался: {e2}")
+            return False
         except Exception as e:
-            logger.error(f"Неожиданная ошибка при отправке файла: {e}")
+            logger.exception(f"Неожиданная ошибка при отправке файла: {e}")
             return False
     
     async def start_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -175,7 +235,6 @@ class PDFBot:
 ✅ Извлечение текста
 ✅ Извлечение таблиц
 ✅ Сохранение форматирования
-✅ Обработка изображений
 
 <b>Безопасность:</b>
 🔒 Все файлы обрабатываются локально
@@ -290,7 +349,7 @@ class PDFBot:
                 await self._extract_text_only_async(update, context, pdf_path, file_info)
             
         except Exception as e:
-            logger.error(f"Ошибка обработки файла: {e}")
+            logger.exception(f"Ошибка обработки файла: {e}")
             await query.edit_message_text(
                 "❌ Произошла ошибка при обработке файла!\n"
                 "Попробуйте еще раз или обратитесь к администратору."
@@ -328,13 +387,14 @@ class PDFBot:
                 # Отправляем результат с таймаутом
                 send_success = await self._send_file_with_timeout(
                     context.bot,
-                    query.message.chat_id,
+                    query.message if query.message is not None else None,
                     output_path,
                     output_name,
                     f"✅ <b>Конвертация завершена!</b>\n"
                     f"📄 {file_info['file_name']} → {output_name}\n\n"
                     f"<i>Примечание: Если макет не сохранился полностью, "
-                    f"используйте опцию 'Только текст' для лучшего результата.</i>"
+                    f"используйте опцию 'Только текст' для лучшего результата.</i>",
+                    update=update
                 )
                 
                 if send_success:
@@ -372,7 +432,7 @@ class PDFBot:
                 "Произошла неожиданная ошибка при обработке файла.\n"
                 "Попробуйте отправить файл еще раз или используйте опцию 'Только текст'."
             )
-            logger.error(f"Критическая ошибка конвертации Word: {e}")
+            logger.exception(f"Критическая ошибка конвертации Word: {e}")
     
     async def _convert_to_word(self, update: Update, context: ContextTypes.DEFAULT_TYPE, 
                               pdf_path: Path, file_info: dict):
@@ -395,11 +455,12 @@ class PDFBot:
             # Отправляем результат с таймаутом
             send_success = await self._send_file_with_timeout(
                 context.bot,
-                query.message.chat_id,
+                query.message if query.message is not None else None,
                 output_path,
                 output_name,
                 f"✅ <b>Конвертация завершена!</b>\n"
-                f"📄 {file_info['file_name']} → {output_name}"
+                f"📄 {file_info['file_name']} → {output_name}",
+                update=update
             )
             
             if send_success:
@@ -439,11 +500,12 @@ class PDFBot:
                 # Отправляем результат с таймаутом
                 send_success = await self._send_file_with_timeout(
                     context.bot,
-                    query.message.chat_id,
+                    query.message if query.message is not None else None,
                     output_path,
                     output_name,
                     f"✅ <b>Конвертация завершена!</b>\n"
-                    f"📊 {file_info['file_name']} → {output_name}"
+                    f"📊 {file_info['file_name']} → {output_name}",
+                    update=update
                 )
                 
                 if send_success:
@@ -467,7 +529,7 @@ class PDFBot:
             logger.error(f"Таймаут конвертации Excel для файла {file_info['file_name']}")
         except Exception as e:
             await query.edit_message_text("❌ Ошибка конвертации в Excel!")
-            logger.error(f"Ошибка конвертации Excel: {e}")
+            logger.exception(f"Ошибка конвертации Excel: {e}")
     
     async def _convert_to_excel(self, update: Update, context: ContextTypes.DEFAULT_TYPE, 
                                pdf_path: Path, file_info: dict):
@@ -485,11 +547,12 @@ class PDFBot:
             # Отправляем результат с таймаутом
             send_success = await self._send_file_with_timeout(
                 context.bot,
-                query.message.chat_id,
+                query.message if query.message is not None else None,
                 output_path,
                 output_name,
                 f"✅ <b>Конвертация завершена!</b>\n"
-                f"📊 {file_info['file_name']} → {output_name}"
+                f"📊 {file_info['file_name']} → {output_name}",
+                update=update
             )
             
             if send_success:
@@ -531,11 +594,12 @@ class PDFBot:
                 # Отправляем результат с таймаутом
                 send_success = await self._send_file_with_timeout(
                     context.bot,
-                    query.message.chat_id,
+                    query.message if query.message is not None else None,
                     output_path,
                     output_name,
                     f"✅ <b>Текст извлечен!</b>\n"
-                    f"📝 {file_info['file_name']} → {output_name}"
+                    f"📝 {file_info['file_name']} → {output_name}",
+                    update=update
                 )
                 
                 if send_success:
@@ -559,7 +623,7 @@ class PDFBot:
             logger.error(f"Таймаут извлечения текста для файла {file_info['file_name']}")
         except Exception as e:
             await query.edit_message_text("❌ Не удалось извлечь текст из файла!")
-            logger.error(f"Ошибка извлечения текста: {e}")
+            logger.exception(f"Ошибка извлечения текста: {e}")
     
     async def _extract_text_only(self, update: Update, context: ContextTypes.DEFAULT_TYPE, 
                                 pdf_path: Path, file_info: dict):
@@ -580,11 +644,12 @@ class PDFBot:
             # Отправляем результат с таймаутом
             send_success = await self._send_file_with_timeout(
                 context.bot,
-                query.message.chat_id,
+                query.message if query.message is not None else None,
                 output_path,
                 output_name,
                 f"✅ <b>Текст извлечен!</b>\n"
-                f"📝 {file_info['file_name']} → {output_name}"
+                f"📝 {file_info['file_name']} → {output_name}",
+                update=update
             )
             
             if send_success:
@@ -602,7 +667,7 @@ class PDFBot:
     async def error_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Обработчик ошибок"""
         error = context.error
-        logger.error(f"Ошибка: {error}")
+        logger.exception(f"Ошибка: {error}")
         
         # Определяем тип ошибки и отправляем соответствующее сообщение
         error_message = "❌ Произошла неожиданная ошибка!\n"
@@ -640,7 +705,7 @@ class PDFBot:
                     parse_mode=ParseMode.HTML
                 )
             except Exception as e:
-                logger.error(f"Ошибка при отправке сообщения об ошибке: {e}")
+                logger.exception(f"Ошибка при отправке сообщения об ошибке: {e}")
 
 def main():
     """Основная функция запуска бота"""
